@@ -1049,6 +1049,170 @@ class VjunosCredentialPatchTests(unittest.TestCase):
         self.check_kind("juniper_vjunosrouter")
 
 
+class VjunosLxcUmountPatchTests(unittest.TestCase):
+    """srl-labs/vrnetlab#468: `umount -f` fails in an LXC, so the config disk of vJunos is never loaded (Amnesiac)."""
+    PATCHES = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "patches")
+
+    def check(self, kind, name):
+        import subprocess
+        self.assertIn(name, KINDS.get(kind).patches)
+        with open(os.path.join(self.PATCHES, name)) as f:
+            lines = f.read().splitlines()
+        i = next(n for n, ln in enumerate(lines) if ln.startswith("@@"))
+        old = [ln[1:] for ln in lines[i + 1:] if ln[:1] in (" ", "-")]
+        new = [ln[1:] for ln in lines[i + 1:] if ln[:1] in (" ", "+")]
+        self.assertIn("\tumount -f -q $MNTDIR", old)
+        self.assertIn("\tumount -q $MNTDIR", new)
+        self.assertFalse([ln for ln in new if "umount -f" in ln])
+        d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        sub = KINDS.get(kind).dir + "/docker"
+        os.makedirs(os.path.join(d, sub))
+        script = os.path.join(d, sub, "make-config.sh")
+        with open(script, "w") as f:
+            f.write("#!/bin/bash\n" * 0 + "\n".join(old) + "\n")
+        subprocess.run(["patch", "-p1", "-F", "0", "--batch", "-i", os.path.join(self.PATCHES, name)], cwd=d,
+                       check=True, capture_output=True)
+        text = open(script).read()
+        self.assertIn("umount -q $MNTDIR", text)
+        self.assertNotIn("umount -f", text)
+
+    def test_router(self):
+        self.check("juniper_vjunosrouter", "juniper_vjunosrouter-0002-lxc-umount.patch")
+
+    def test_switch(self):
+        self.check("juniper_vjunosswitch", "juniper_vjunosswitch-0002-lxc-umount.patch")
+
+
+class H3cComwareTests(unittest.TestCase):
+    PATCH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "patches",
+                         "h3c_comware-0001-add-builder.patch")
+
+    def test_labhub_rules(self):
+        cases = [("h3cvsr1k-7.1.064-R1362P12", "vsr", "7.1.064-R1362P12"),
+                 ("hpvsr-7.1.064-R1362P12", "vsr", "7.1.064-R1362P12"),
+                 ("h3cvswitch_S9850-7.1.070-R7639P06", "s9850", "7.1.070-R7639P06")]
+        for name, model, ver in cases:
+            with self.subTest(name):
+                hit = KINDS.infer_labhub(name, entry_id=9)
+                self.assertEqual((hit["kind"], hit["groups"]["model"], hit["ver"]), ("h3c_comware", model, ver))
+                self.assertEqual(hit["target"], f"h3c_{model}-{ver}.qcow2")
+        for name in ("h3cvsr1k-6.0", "h3cvswitch_S5820", "hpvsr"):
+            self.assertIsNone(KINDS.infer_labhub(name, entry_id=9), name)
+
+    def test_vendor_files_and_tags(self):
+        k = KINDS.get("h3c_comware")
+        for fn, tag in (("h3c_vsr-7.1.064-R1362P12.qcow2", "vrnetlab/h3c_comware:vsr-7.1.064-R1362P12"),
+                        ("h3c_s9850-7.1.070-R7639P06.qcow2", "vrnetlab/h3c_comware:s9850-7.1.070-R7639P06")):
+            hit = KINDS.detect_vendor_file(fn)
+            self.assertEqual(hit["kind"], "h3c_comware", fn)
+            self.assertEqual(hit["target"], fn)
+            self.assertEqual(k.tag_for(hit["target"]), tag)
+            rec = registry.local_record(KINDS, fn, "/x/" + fn)
+            self.assertEqual((rec["tag"], rec["family"]), (tag, hit["groups"]["model"]))
+
+    def test_runs_as_huawei_vrp_in_templates(self):
+        k = KINDS.get("h3c_comware")
+        self.assertEqual(k.clab_kind, "huawei_vrp")
+        self.assertEqual(KINDS.get("huawei_vrp").clab_kind, "huawei_vrp")
+        self.assertEqual(KINDS.get("cisco_vios").clab_kind, "cisco_vios")
+        self.assertIs(KINDS.by_repo("vrnetlab/h3c_comware"), k)
+        e = nodetpl.entry_for_tag(KINDS, "vrnetlab/h3c_comware:vsr-7.1.064-R1362P12", CREDS)
+        self.assertEqual((e["kind"], e["name"], e["interfacePattern"]), ("huawei_vrp", "h3c-vsr-7.1.064-r1362p12", "eth{n}"))
+        self.assertEqual(e["credentials"]["username"], "admin")
+        self.assertEqual(e["env"], {"QEMU_MEMORY": "4096", "QEMU_SMP": "2"})
+        doc = template.render_topology(k, "vrnetlab/h3c_comware:vsr-7.1.064-R1362P12", CREDS, "vsr", "x")[1]
+        self.assertEqual(set(doc["topology"]["kinds"]), {"huawei_vrp"})
+        self.assertEqual({n["kind"] for n in doc["topology"]["nodes"].values()}, {"huawei_vrp"})
+        self.assertEqual(template.ui_entry(k, "vrnetlab/h3c_comware:vsr-1", "vsr-1")["kind"], "huawei_vrp")
+
+    def test_family_built_match(self):
+        rec = {"kind": "h3c_comware", "tag": "vrnetlab/h3c_comware:vsr-7.1.064-R1362P12", "family": "vsr"}
+        inv = Inventory.__new__(Inventory)
+        inv.kinds = KINDS
+        inv.tags = {"vrnetlab/h3c_comware:vsr-7.1.099-R1": {"id": "x"}}
+        self.assertEqual(inv.built_match(rec)[0], "vrnetlab/h3c_comware:vsr-7.1.099-R1")
+        inv.tags = {"vrnetlab/h3c_comware:s9850-7.1.070-R7639P06": {"id": "x"}}
+        self.assertIsNone(inv.built_match(rec))
+
+    def test_makefile_version_matches_rule(self):
+        import re
+        import subprocess
+        d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        subprocess.run(["patch", "-p1", "-F", "0", "--batch", "-i", self.PATCH], cwd=d, check=True, capture_output=True)
+        mk = open(os.path.join(d, "h3c", "h3c_comware", "Makefile")).read()
+        sed = re.search(r"VERSION=\$\(shell echo \$\(IMAGE\) \| sed -e '(.*)'\)", mk).group(1)
+        for fn in ("h3c_vsr-7.1.064-R1362P12.qcow2", "h3c_s9850-7.1.070-R7639P06.qcow2"):
+            out = subprocess.run(["sed", "-e", sed], input=fn, capture_output=True, text=True, check=True).stdout.strip()
+            self.assertEqual(out, KINDS.get("h3c_comware").predict_version(fn))
+
+    def test_patch_creates_builder_in_empty_work_copy(self):
+        from climg import build
+        d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        vr = os.path.join(d, "vrnetlab")
+        os.makedirs(os.path.join(vr, "common"))
+        for ln in ("makefile.include", "makefile-sanity.include"):
+            open(os.path.join(vr, ln), "w").close()
+        cfg = mock.Mock(vrnetlab=vr, work_dir=os.path.join(d, "work"))
+        k = KINDS.get("h3c_comware")
+        self.assertTrue(k.dir_from_patch)
+        bdir, vdir = build.prepare_work_copy(cfg, k, "t")
+        applied = build.apply_patches(k, bdir, PatchTests._Log())
+        self.assertEqual([a["name"] for a in applied], ["h3c_comware-0001-add-builder.patch"])
+        for rel in ("Makefile", "README.md", "docker/Dockerfile", "docker/launch.py"):
+            self.assertTrue(os.path.isfile(os.path.join(vdir, rel)), rel)
+        self.assertTrue(os.access(os.path.join(vdir, "docker", "launch.py"), os.X_OK))
+        light, lvdir = build.prepare_work_copy(cfg, k, "t2", light=True)
+        self.assertTrue(os.path.isfile(os.path.join(lvdir, "Makefile")))
+        # a checkout that already has the directory is copied as usual (no patch creation)
+        os.makedirs(os.path.join(vr, "h3c", "h3c_comware"))
+        open(os.path.join(vr, "h3c", "h3c_comware", "Makefile"), "w").close()
+        _, vdir2 = build.prepare_work_copy(cfg, k, "t3")
+        self.assertTrue(os.path.isfile(os.path.join(vdir2, "Makefile")))
+
+    def test_launcher_is_valid_python_and_aborts_ztp_blindly(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        import subprocess
+        subprocess.run(["patch", "-p1", "-F", "0", "--batch", "-i", self.PATCH], cwd=d, check=True, capture_output=True)
+        src = open(os.path.join(d, "h3c", "h3c_comware", "docker", "launch.py")).read()
+        compile(src, "launch.py", "exec")
+        self.assertIn('self.boot_ticks % 15 == 0', src)
+        self.assertIn('rb"[Aa]utomatic configuration"', src)
+
+
+class PnetNamedImageTests(unittest.TestCase):
+    """EVE/PNET directory names (the LabHub entry names) of the images the lab owner uses."""
+
+    def test_labhub_names(self):
+        cases = [("fortinet-FGT-v7.0.3build0237", "fortinet_fortigate", "fortios-v7.0.3.qcow2"),
+                 ("vios-adventerprisek9-m-15.6.2T", "cisco_vios", "cisco_vios-15.6.2T.qcow2"),
+                 ("viosl2-adventerprisek9-m-15.2.4055", "cisco_vios", "cisco_viosl2-15.2.4055.qcow2")]
+        for name, kind, target in cases:
+            with self.subTest(name):
+                hit = KINDS.infer_labhub(name, entry_id=1)
+                self.assertEqual((hit["kind"], hit["target"]), (kind, target))
+
+    def test_vendor_files_and_tags(self):
+        k = KINDS.get("cisco_vios")
+        for fn, tag in (("vios-adventerprisek9-m-15.6.2T.qcow2", "vrnetlab/cisco_vios:15.6.2T"),
+                        ("viosl2-adventerprisek9-m-15.2.4055.qcow2", "vrnetlab/cisco_vios:L2-15.2.4055")):
+            hit = KINDS.detect_vendor_file(fn)
+            self.assertEqual(hit["kind"], "cisco_vios", fn)
+            self.assertEqual(k.tag_for(hit["target"]), tag, fn)
+
+
+class SshPromptTests(unittest.TestCase):
+    def test_comware_prompt_after_nul(self):
+        import re
+        k = KINDS.get("h3c_comware")
+        rx = re.compile(r"(?:^|[\r\n\x00])" + k.ssh_prompt + r"[ \t]*$")
+        self.assertTrue(rx.search("banner\r\r\n\x00<dut>"))
+        self.assertTrue(rx.search("\r\n[dut-vlan1]"))
+
+
 if __name__ == "__main__":
     unittest.main()
 
