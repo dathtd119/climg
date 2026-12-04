@@ -25,7 +25,7 @@ def ssh_probe(kind, creds, ip, run_dir, log):
     forced_pw_change/no_prompt."""
     import pexpect  # lazy: only `test` needs it
     user, pw = creds["username"], creds["password"]
-    prompt = re.compile(r"(?:^|[\r\n])" + kind.ssh_prompt + r"[ \t]*$")
+    prompt = re.compile(r"(?:^|[\r\n\x00])" + kind.ssh_prompt + r"[ \t]*$")
     more = re.compile(r"--\s*[Mm]ore\s*--|<--- More --->")
     transcript = open(os.path.join(run_dir, "ssh.txt"), "a")
     child = pexpect.spawn("ssh", SSH_OPTS + [f"{user}@{ip}"], encoding="utf-8", codec_errors="replace", timeout=60)
