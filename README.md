@@ -42,10 +42,11 @@ extra_cache_dirs:                                # read-only caches laid out as 
 images_dirs:                                     # hand-imported vendor images (default: <state>/images)
   - ~/.local/share/climg/images
 workspace: ~/.clab                                # containerlab workspace (written by init)
-app_container: containerlab-app                  # running containerlab-app, if any
-nodetpl_file: ~/.clab/ui/custom-nodes.json            # host path of the app's Node Template file; absent = REST only
-nodetpl_url: https://127.0.0.1:3001              # app base URL for the REST writer
-nodetpl_writer: auto                             # auto (REST if reachable, else file) | file | rest
+app_container: containerlab-app                  # official app container (ghcr.io/srl-labs/containerlab-web)
+app_home: /home/node                             # $HOME of the container user (file writer only; default: asked via docker exec)
+nodetpl_file: null                               # host path backing <app $HOME>/.clab/ui/custom-nodes.json; null = REST only
+nodetpl_url: https://127.0.0.1:3001              # app base URL for the REST writer (loopback, self-signed TLS accepted)
+nodetpl_writer: rest                             # rest (recommended) | auto (= rest, fails if the app is down) | file
 mirrors: [main, drive, legacy]                   # LabHub hostname keys in failover order ("secondary" redirects: skip)
 disk_floor_gb: 15                                # checked before and after a download and before a build
 max_builds: 2                                    # concurrent builds (flock slots)
@@ -89,8 +90,8 @@ Refs accepted by `show/pull/template/test`: `labhub:<name>[@sha1prefix]`, `local
 | `lab <file\|dir>... [--pull --yes]` | parse `.clab.yml/.yaml` (node > group > kinds > defaults), classify every image: BUILT, BUILDABLE-CACHED, PULLABLE, VENDOR-FILE, REGISTRY, MISSING (with a hint); `--pull` builds the missing buildable ones. Exit 1 if anything is MISSING | `climg lab ~/containerlab/labs/templates` |
 | `pull <ref> [--yes] [--force] [--tag T]` | download (resume, size+md5/sha1, HTML/quota-page detection), extract, build in a work copy, record; no-op when already built | `climg pull labhub:iosv-159-3-m6 --yes` |
 | `add <file> [--kind K] [--version V] [--tag T] [--build] [--yes]` | register a vendor file (kind/version from its real vendor name, confirmed with `make version-test`; original path kept) and optionally build it | `climg add ./c8000v-universalk9_16G_serial.17.16.01a.qcow2 --build --yes` |
-| `template <ref\|kind> [-o DIR] [--ui JSON]` | write a 2-node `.clab.yml` (eth1<->eth1, credentials from config, QEMU_MEMORY/QEMU_SMP, header with interfaces, login, boot time, pull hint) and/or merge an entry into a containerlab-app `clab-node-templates.json` | `climg template vsrx -o /tmp/tpl` |
-| `init [--workspace P] [--images-dir P] [--vrnetlab P] [--app-container NAME] [--yes]` | detect defaults, show them, confirm (unless `--yes`), write the config, create the dirs. Workspace: flag > running app container (configured name, else `containerlab-app`, else any container whose image contains `containerlab-web`) -> its `WEB_LOCAL_WORKSPACE` (else `~/.clab`) > `~/.clab`. Node Template file: host source of the app's `/root/.clab` mount + `/ui/custom-nodes.json` (no such mount: REST only); without an app `~/.clab/ui/custom-nodes.json` | `climg init --yes` |
+| `template <ref\|kind> [-o DIR] [--ui JSON]` | write a 2-node `.clab.yml` (eth1<->eth1, credentials from config, QEMU_MEMORY/QEMU_SMP, header with interfaces, login, boot time, pull hint) and/or merge an entry into any Node Template JSON array file given by `--ui` (not read by the app; use `nodetpl add` for the app) | `climg template vsrx -o /tmp/tpl` |
+| `init [--workspace P] [--images-dir P] [--vrnetlab P] [--app-container NAME] [--yes]` | detect defaults, show them, confirm (unless `--yes`), write the config, create the dirs. Workspace: flag > running app container (configured name, else `containerlab-app`, else any container whose image contains `containerlab-web`) -> its `WEB_LOCAL_WORKSPACE` (else `~/.clab`) > `~/.clab`. Node Template file: only when a container mount has destination `$HOME/.clab` (or `$HOME/.clab/ui`) of the app's user (`$HOME` via `docker exec`, stored as `app_home`); otherwise, and without an app, REST only | `climg init --yes` |
 | `scan` | image files (`*.qcow2 *.vmdk *.tgz *.tar.gz *.bin *.iol`) in the images dir(s): kind, version, predicted tag, `IMPORTED (not built)` / `BUILT`; feeds `search --source local` and `images` | `climg scan` |
 | `build <file\|local:key> [--yes]` | `add` + build; prints the Node Template result | `climg build local:FGT_VM64_KVM-v7.6.2.F-build3462-FORTINET.out.kvm.qcow2 --yes` |
 | `nodetpl list\|sync [--dry-run]\|add <ref\|image>\|remove <name> [--writer file\|rest]` | manage the web UI Node Templates climg owns (see below) | `climg nodetpl sync` |
@@ -113,15 +114,24 @@ tag first (e.g. to `climg test T` before replacing the real tag).
 
 `juniper_vjunosswitch` and `juniper_vjunosrouter` carry `<kind>-0001-lab-credentials.patch`: the launcher applies the lab `USERNAME`/`PASSWORD` (SHA-512 hashed) to the login user and root at boot instead of the hard-coded `admin` / `admin@123`; images built before it must be rebuilt once.
 
+Both also carry `<kind>-0002-lxc-umount.patch` ([srl-labs/vrnetlab#468](https://github.com/srl-labs/vrnetlab/issues/468)): `make-config.sh` ran `umount -f`, which fails inside an LXC container ("block devices are not permitted on filesystem"), so the `vmm-config.tgz` config disk was never loaded and the VM came up as `FreeBSD/amd64 (Amnesiac)` without the login user. The patch drops `-f`. Rebuild the vJunos image (`climg pull ... --force --tag <new>`) when the Docker host is an LXC.
+
+`h3c_comware` (H3C vSR1000 / S9850, run in containerlab as kind `huawei_vrp`) has no builder upstream: `patches/h3c_comware-0001-add-builder.patch` creates `h3c/h3c_comware/` in the build work copy (`dir_from_patch: true`; `clab_kind: huawei_vrp` is the kind written to Node Templates and `climg test` labs). Name the disk `h3c_vsr-<ver>.qcow2` / `h3c_s9850-<ver>.qcow2`, or pull `labhub:h3cvsr1k-...` / `hpvsr-...` / `h3cvswitch_S9850-...`. Only `ethN` interface names work with `huawei_vrp`.
+
 ## Node Templates (containerlab-app node palette)
 
 After every successful `pull`, `add --build` or `build`, climg upserts one Node Template (`name, kind, image, icon,
-baseName, interfacePattern, setDefault:false, env QEMU_MEMORY/QEMU_SMP`; no credentials) into
-`<app home>/.clab/ui/custom-nodes.json`. Name = `<vendor>-<model>-<version>`, lower-case except the version, e.g.
+baseName, interfacePattern, setDefault:false, env QEMU_MEMORY/QEMU_SMP`, and `credentials {username, password}` when the config sets them) into
+the official app's store (`$HOME/.clab/ui/custom-nodes.json` of the container user, `/home/node` in `ghcr.io/srl-labs/containerlab-web`; `WEB_LOCAL_WORKSPACE` does not move it). Name = `<vendor>-<model>-<version>`, lower-case except the version, e.g.
 `cisco-vios-159-3.m6`, `juniper-vsrx-24.4R1.9`, `huawei-ne40e-lh266`, `fortinet-fortigate-7.6.2`,
 `paloalto-pa-vm-11.2.5` (model token from the kind: `ui.model` in `kinds.yaml`, else the kind name after the vendor; Huawei
 model from the tag prefix). Icons come from `ui.icon` in `kinds.yaml` (names the UI supports: router, switch, leaf,
 spine, super-spine, dcgw, firewall, container, vm, server, client, controller, cloud, pon, rgw, ue). `interfacePattern` is the vendor interface name containerlab maps to ethN (`ge-0/0/{n:0}`, `GigabitEthernet{n:2}`, ... per `ui.pattern` in `kinds.yaml`; `eth{n}` where containerlab has no alias). `nodetpl sync` moves untouched templates from the old `eth{n}` to it and keeps a pattern you set. The browser needs a refresh to see changes.
+
+Credentials: with `credentials` in the config, each owned template carries `credentials: {username, password}`; the app
+copies a template's fields into every node placed from it (written as the node's own `credentials` in the topology YAML),
+so GUI-created nodes get the lab login without editing. The password is stored in plain text in `custom-nodes.json` and
+in the 0600 `nodetpl-owned.json` baseline (as in every topology climg writes); `nodetpl sync` adds or updates it on existing owned templates, and a value you edit in the UI is kept. It is masked in `--json` output, job files and logs.
 
 Ownership: names created by climg are listed in `~/.local/share/climg/nodetpl-owned.json`; climg never modifies or
 deletes any other template (a clashing foreign name is skipped with a warning), and always re-reads right before writing
@@ -141,11 +151,24 @@ templates `customized: true`.
 Writers (`nodetpl_writer`, `--writer`):
 
 * `rest` - POST/DELETE per entry on `/api/runtime/ui/custom-nodes` (session cookie from `/auth/endpoints`, self-signed
-  TLS accepted). **Default when the app answers** (`auto`): the app itself validates and writes the file with its own
-  ownership/permissions, needs no docker access and never replaces the whole list.
-* `file` - read-modify-write of the JSON file. Writable by the user: written directly; root-owned (the app creates it
-  as root): `docker exec -i <app>` writes a temp file and `mv`s it inside the container. Used by `auto` when the app is
-  not reachable and the file path is known.
+  TLS accepted). **Recommended**: the app itself validates and writes its store with its own ownership/permissions,
+  needs no docker access and never replaces the whole list. `auto` (the default when unset) is the same, and fails
+  with a clear error when the app does not answer: it never falls back to writing a file the app may not read.
+* `file` - explicit opt-in. Read-modify-write of the JSON file at `nodetpl_file`; if it is not writable by the user,
+  `docker exec -i <app>` writes a temp file and `mv`s it at `<container $HOME>/.clab/ui/custom-nodes.json` (`$HOME` from
+  `app_home`, else `docker exec <app> sh -c 'echo $HOME'`). `climg init` sets `nodetpl_file` only when a mount of the
+  container has destination `$HOME/.clab` (or `$HOME/.clab/ui`); otherwise it stays REST only.
+
+### Official containerlab web app
+
+```yaml
+app_container: containerlab-app
+nodetpl_url: https://127.0.0.1:3001
+nodetpl_writer: rest
+```
+
+climg runs on the app's host and talks to the app on loopback (the app: local-labs mode, no app sign-in; humans go
+through oauth2-proxy). `climg doctor` checks `GET /auth/endpoints` + `GET /api/runtime/ui/custom-nodes` on `nodetpl_url`.
 
 `nodetpl sync` = one template per built vrnetlab image of a known kind (including images not built by climg) and removal
 of owned templates whose image is gone; `--dry-run` only reports.
