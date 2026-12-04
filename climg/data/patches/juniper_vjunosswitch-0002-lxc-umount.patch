@@ -1,0 +1,16 @@
+# vJunos-switch: drop "umount -f" from make-config.sh (srl-labs/vrnetlab#468).
+# Inside an LXC container `umount -f` fails with "block devices are not permitted on filesystem",
+# so the vmm-config.tgz config disk is never cleanly unmounted/flushed and the VM boots as Amnesiac
+# (no juniper.conf, so no login user). A plain `umount -q` works in LXC and on bare metal.
+diff --git a/juniper/vjunosswitch/docker/make-config.sh b/juniper/vjunosswitch/docker/make-config.sh
+--- a/juniper/vjunosswitch/docker/make-config.sh
++++ b/juniper/vjunosswitch/docker/make-config.sh
+@@ -7,7 +7,7 @@
+ }
+ cleanup () {
+ 	echo "Cleaning up..."
+-	umount -f -q $MNTDIR
++	umount -q $MNTDIR
+ 	losetup -d $LOOPDEV
+ 	rm -rfv $STAGING
+ 	rm -rfv $MNTDIR
