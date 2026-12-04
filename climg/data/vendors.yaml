@@ -16,6 +16,7 @@ display:
   arista: Arista
   nokia: Nokia
   huawei: Huawei
+  h3c: H3C
   fortinet: Fortinet
   paloalto: Palo Alto
 

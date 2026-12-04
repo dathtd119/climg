@@ -28,6 +28,11 @@ class Kind:
         self.image_ext = ["." + e.lstrip(".") for e in d["image_ext"]]
         self.target = d["target"]
         self.family_match = bool(d.get("family_match"))
+        # containerlab kind the image runs as (Node Templates, smoke lab); differs from the climg kind name when the
+        # vrnetlab platform has no containerlab kind of its own (h3c_comware runs as huawei_vrp)
+        self.clab_kind = d.get("clab_kind") or name
+        # the platform dir does not exist in the vrnetlab checkout: a patch creates it in the work copy
+        self.dir_from_patch = bool(d.get("dir_from_patch"))
         self.make = d["make"]
         self.patches = list(d.get("patches") or [])
         for pn in self.patches:
@@ -51,7 +56,7 @@ class Kind:
     def _rule(r):
         flags = re.I if "i" in str(r.get("flags", "")) else 0
         return {"re": re.compile(r["re"], flags), "ver": r.get("ver"), "target": r.get("target"),
-                "section": r.get("section", "QEMU")}
+                "section": r.get("section", "QEMU"), "model": r.get("model")}
 
     @property
     def alias(self):
@@ -67,6 +72,8 @@ class Kind:
             return None
         groups = {k: v for k, v in m.groupdict().items() if v is not None}
         groups.update(extra or {})
+        if rule.get("model"):          # constant model of the rule (e.g. one name pattern per H3C model)
+            groups["model"] = rule["model"]
         ver = rule["ver"].format(**groups) if rule["ver"] else groups.get("ver")
         if not ver:
             return None

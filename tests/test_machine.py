@@ -244,11 +244,11 @@ class VendorInventory(Env):
         doc = json.loads(out)
         self.assertEqual(doc["counts"], {"QEMU": 3, "IOL": 0, "DYNAMIPS": 1})
         self.assertEqual(doc["vendors"], [{"vendor": "Cisco", "entries": 1, "buildable": 0},
-                                          {"vendor": "H3C", "entries": 2, "buildable": 0},
+                                          {"vendor": "H3C", "entries": 2, "buildable": 2},
                                           {"vendor": "Palo Alto", "entries": 1, "buildable": 1}])
 
     def test_pull_unbuildable_and_dynamips_refused(self):
-        for ref in ("labhub:h3cvsr1k-7.1.064-R1362P12", "labhub:c7200-adventerprisek9-mz.152-4.S2.image"):
+        for ref in ("labhub:c7200-adventerprisek9-mz.152-4.S2.image"):
             rc, out, err = self.run_inv("pull", "--json", "--yes", ref)
             self.assertEqual(rc, 1, ref)
             self.assertEqual(json.loads(out)["error"]["code"], "not_found", ref)

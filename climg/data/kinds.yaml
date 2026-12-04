@@ -21,6 +21,11 @@
 #   patches                 file names in patches/ applied with `patch -p1` to the build work copy (never the checkout);
 #                           a patch that does not apply fails the build; names + sha256 go to builds.json and the
 #                           image label `climg.patches`
+#   clab_kind               containerlab kind the image runs as (Node Templates, `climg test`); default = the kind name.
+#                           h3c_comware runs as huawei_vrp
+#   dir_from_patch          true when the platform dir does not exist in the vrnetlab checkout; the kind's patch
+#                           creates it in the work copy (h3c/h3c_comware)
+#   labhub/vendor_files `model`  constant `model` group of a rule (family kinds whose name pattern has no model part)
 #   ssh_prompt / probe      used by `climg test` (regex of the CLI prompt; commands + regex of the version output)
 # Entries marked `confirmed: false` were derived from the vrnetlab Makefiles/launchers but never smoke-tested here.
 
@@ -353,6 +358,33 @@ kinds:
     probe: {pre: ["screen-length 0 temporary"], cmd: "display version", regex: 'VRP \(R\) software.*'}
     ports: {mgmt: "MEth0/0/0", data: "Ethernet1/0/{n}", first: 0}   # ce12800 uses GE1/0/{n}
     ui: {icon: router}
+
+  h3c_comware:
+    vendor: h3c
+    dir: h3c/h3c_comware
+    dir_from_patch: true            # patches/h3c_comware-0001-add-builder.patch creates the builder in the work copy
+    clab_kind: huawei_vrp           # delivers startup-config + credentials; only ethN interface names are accepted
+    repo: vrnetlab/h3c_comware
+    aliases: [h3c, comware, vsr, s9850]
+    family_match: true              # tag = <model>-<version>: vsr-7.1.064-R1362P12, s9850-7.1.070-R7639P06
+    image_ext: [qcow2]
+    target: "h3c_{model}-{ver}.qcow2"
+    version_rules:
+      - {re: 'h3c_(vsr|s9850)-(.*)\.qcow2', fmt: '\1-\2'}
+    labhub:
+      - {re: '^(?:h3cvsr1k|hpvsr)-(?P<ver>7\.1\.\d+-[ER]\d{4}\w*)$', model: vsr}
+      - {re: '^h3cvswitch_S9850-(?P<ver>7\.1\.\d+-[ER]\d{4}\w*)$', model: s9850}
+    vendor_files:
+      - {re: '^h3c_(?P<model>vsr|s9850)-(?P<ver>.+)\.qcow2$'}
+    example: h3c_vsr-7.1.064-R1362P12.qcow2
+    patches: [h3c_comware-0001-add-builder.patch]
+    resources: {ram_mb: 4096, vcpu: 2}   # vSR needs 2 GB, S9850 4 GB; containerlab huawei_vrp defaults 2 GB, so set both
+    boot_budget_s: 900
+    confirmed: false
+    ssh_prompt: '[<\[][\w.\-~]+[>\]]'
+    probe: {pre: ["screen-length disable"], cmd: "display version", regex: 'Comware Software, Version 7\.1\.\S+'}
+    ports: {mgmt: "GE(last+1)/0 vSR, M-GigabitEthernet0/0/0 S9850", data: "GE{n}/0", first: 1}   # S9850: HundredGigE1/0/{n}; only ethN is accepted by huawei_vrp
+    ui: {icon: router, model: comware}
 
   fortinet_fortigate:
     vendor: fortinet

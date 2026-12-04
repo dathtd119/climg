@@ -227,12 +227,18 @@ def prepare_work_copy(cfg, kind, name, log=None, light=False):
             shutil.copy2(os.path.join(vr, fn), bdir)
     if light:
         os.makedirs(os.path.join(bdir, kind.dir))
-        shutil.copy2(os.path.join(vr, kind.dir, "Makefile"), os.path.join(bdir, kind.dir))
+        if kind.dir_from_patch and not os.path.isdir(os.path.join(vr, kind.dir)):
+            apply_patches(kind, bdir, log)   # only the Makefile is needed for version-test
+        else:
+            shutil.copy2(os.path.join(vr, kind.dir, "Makefile"), os.path.join(bdir, kind.dir))
         return bdir, os.path.join(bdir, kind.dir)
     shutil.copytree(os.path.join(vr, "common"), os.path.join(bdir, "common"), ignore=ign)
     if os.path.isdir(os.path.join(vr, kind.vendor_common)):
         shutil.copytree(os.path.join(vr, kind.vendor_common), os.path.join(bdir, kind.vendor_common), ignore=ign)
-    shutil.copytree(os.path.join(vr, kind.dir), os.path.join(bdir, kind.dir), ignore=ign)
+    if kind.dir_from_patch and not os.path.isdir(os.path.join(vr, kind.dir)):
+        os.makedirs(os.path.join(bdir, kind.dir))     # the kind's patch creates the platform dir
+    else:
+        shutil.copytree(os.path.join(vr, kind.dir), os.path.join(bdir, kind.dir), ignore=ign)
     if log:
         log(f"work copy prepared: {bdir}")
     return bdir, os.path.join(bdir, kind.dir)
@@ -253,7 +259,8 @@ def apply_patches(kind, bdir, log, patches_dir=PATCHES_DIR):
             tail = "\n".join((p.stdout or "").splitlines()[-15:])
             raise ClimgError(f"patch {name} (sha256 {digest[:12]}) does not apply to the vrnetlab checkout for "
                              f"{kind.dir} (rc={p.returncode}); the upstream files changed? tail:\n{tail}", "build_failed")
-        log(f"patch applied: {name} sha256 {digest}")
+        if log:
+            log(f"patch applied: {name} sha256 {digest}")
         applied.append({"name": name, "sha256": digest})
     return applied
 

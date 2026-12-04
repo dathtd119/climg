@@ -132,7 +132,7 @@ def run_test(cfg, kind, tag, key, budget=None):
         return finish(cfg, rec, log)
     rec["stages"]["build"] = "ok"
     rec["image_id"] = img["Id"]
-    node = {"kind": kind.name, "image": tag, "credentials": {"username": creds["username"],
+    node = {"kind": kind.clab_kind, "image": tag, "credentials": {"username": creds["username"],
                                                               "password": creds["password"]}}
     env = template.node_env(kind)
     if env:

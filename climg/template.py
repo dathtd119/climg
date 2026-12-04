@@ -43,8 +43,8 @@ def render_topology(kind, tag, creds, ver, hint_ref):
     if env:
         kdef["env"] = env
     doc = {"name": lab_name(kind, ver),
-           "topology": {"kinds": {kind.name: kdef},
-                        "nodes": {f"{short}1": {"kind": kind.name}, f"{short}2": {"kind": kind.name}},
+           "topology": {"kinds": {kind.clab_kind: kdef},
+                        "nodes": {f"{short}1": {"kind": kind.clab_kind}, f"{short}2": {"kind": kind.clab_kind}},
                         "links": [{"endpoints": [f"{short}1:eth1", f"{short}2:eth1"]}]}}
     res = kind.resources
     ram = f"{res['ram_mb']} MB RAM, {res['vcpu']} vCPU" if kind.qemu_env else "VM size fixed by the vrnetlab launcher"
@@ -62,7 +62,7 @@ def render_topology(kind, tag, creds, ver, hint_ref):
 
 
 def ui_entry(kind, tag, ver):
-    return {"name": f"{kind.human_name} {ver}", "kind": kind.name, "image": tag,
+    return {"name": f"{kind.human_name} {ver}", "kind": kind.clab_kind, "image": tag,
             "icon": kind.ui.get("icon", "pe"), "baseName": kind.alias.replace("_", ""),
             "interfacePattern": interface_pattern(kind), "setDefault": False}
 

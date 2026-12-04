@@ -666,7 +666,7 @@ def cmd_doctor(args, cfg, kinds):
     vr = cfg.vrnetlab
     if vr and os.path.isdir(os.path.join(vr, "common")):
         g = run(["git", "-C", vr, "rev-parse", "--short", "HEAD"])
-        missing = [k.dir for k in kinds if not os.path.isfile(os.path.join(vr, k.dir, "Makefile"))]
+        missing = [k.dir for k in kinds if not k.dir_from_patch and not os.path.isfile(os.path.join(vr, k.dir, "Makefile"))]
         add("vrnetlab", True, f"{vr} @ {g.stdout.strip()}" + (f"; kinds without a platform dir: {', '.join(missing)}"
                                                            if missing else ""))
     else:

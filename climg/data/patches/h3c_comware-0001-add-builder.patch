@@ -1,0 +1,386 @@
+# h3c_comware: add the H3C Comware builder (vSR1000 router + S9850 switch) to the vrnetlab work copy.
+#
+# Creates h3c/h3c_comware/{Makefile,README.md,docker/Dockerfile,docker/launch.py}; modelled on huawei/huawei_vrp.
+# Containerlab runs the image as kind `huawei_vrp`. Source: laptop POC (REPORT2.md), plus a blind CTRL_D to abort the
+# S9850 ZTP when the "Automatic configuration" banner is not matched (flaky ready detection).
+# Applied by climg with `patch -p1` inside the build work copy; the vrnetlab checkout is never modified.
+#
+diff --git a/h3c/h3c_comware/Makefile b/h3c/h3c_comware/Makefile
+new file mode 100644
+index 0000000..ddc0d17
+--- /dev/null
++++ b/h3c/h3c_comware/Makefile
+@@ -0,0 +1,12 @@
++VENDOR=H3C
++NAME=Comware
++IMAGE_FORMAT=qcow2
++IMAGE_GLOB=*.qcow2
++
++# match versions like:
++# h3c_vsr-<any version string>.qcow2
++# h3c_s9850-<any version string>.qcow2
++VERSION=$(shell echo $(IMAGE) | sed -e 's/h3c_\(vsr\|s9850\)-\(.*\)\.qcow2/\1-\2/')
++
++-include ../../makefile-sanity.include
++-include ../../makefile.include
+diff --git a/h3c/h3c_comware/README.md b/h3c/h3c_comware/README.md
+new file mode 100644
+index 0000000..e6af8f3
+--- /dev/null
++++ b/h3c/h3c_comware/README.md
+@@ -0,0 +1,20 @@
++# H3C Comware (vSR1000 router, S9850 switch)
++
++Created by the climg patch `h3c_comware-0001-add-builder.patch` (modelled on vrnetlab `huawei/huawei_vrp`).
++Run the image as containerlab kind `huawei_vrp`: it passes `--username --password --hostname --connection-mode`,
++copies `startup-config:` to `/config/startup-config.cfg` and applies `credentials:`.
++
++Rename the disk image to one of:
++
++```
++h3c_vsr-<version>.qcow2      (from h3cvsr1k-*/virtioa.qcow2, Comware 7.1.064)
++h3c_s9850-<version>.qcow2    (from h3cvswitch_S9850-*/hda.qcow2, Comware 7.1.070)
++```
++
++`make docker-image` tags it `vrnetlab/h3c_comware:<model>-<version>`, e.g. `vrnetlab/h3c_comware:vsr-7.1.064-R1362P12`.
++
++Notes:
++
++* vSR boots in about 30 s; S9850 takes 1-5 min (the launcher sends CTRL_D to abort the DHCP/TFTP "Automatic configuration").
++* The launcher runs `undo password-control enable` and relaxes the length/composition rules so short lab passwords work.
++* A startup config is typed line by line into system-view (Comware 7.1 has no partial-merge command on these images).
+diff --git a/h3c/h3c_comware/docker/Dockerfile b/h3c/h3c_comware/docker/Dockerfile
+new file mode 100644
+index 0000000..e739d4c
+--- /dev/null
++++ b/h3c/h3c_comware/docker/Dockerfile
+@@ -0,0 +1,7 @@
++FROM ghcr.io/srl-labs/vrnetlab-base:0.3.0
++
++ARG IMAGE
++COPY $IMAGE* /
++COPY *.py /
++
++EXPOSE 22 80 443 161/udp 830 5000 10000-10099 57400
+diff --git a/h3c/h3c_comware/docker/launch.py b/h3c/h3c_comware/docker/launch.py
+new file mode 100755
+index 0000000..9442383
+--- /dev/null
++++ b/h3c/h3c_comware/docker/launch.py
+@@ -0,0 +1,316 @@
++#!/usr/bin/env python3
++
++import datetime
++import logging
++import os
++import re
++import signal
++import sys
++import time
++
++import vrnetlab
++
++STARTUP_CONFIG_FILE = "/config/startup-config.cfg"
++MGMT_VPN = "__MGMT_VPN__"
++
++
++def handle_SIGCHLD(signal, frame):
++    os.waitpid(-1, os.WNOHANG)
++
++
++def handle_SIGTERM(signal, frame):
++    sys.exit(0)
++
++
++signal.signal(signal.SIGINT, handle_SIGTERM)
++signal.signal(signal.SIGTERM, handle_SIGTERM)
++signal.signal(signal.SIGCHLD, handle_SIGCHLD)
++
++TRACE_LEVEL_NUM = 9
++logging.addLevelName(TRACE_LEVEL_NUM, "TRACE")
++
++
++def trace(self, message, *args, **kws):
++    # Yes, logger takes its '*args' as 'args'.
++    if self.isEnabledFor(TRACE_LEVEL_NUM):
++        self._log(TRACE_LEVEL_NUM, message, args, **kws)
++
++
++logging.Logger.trace = trace
++
++
++class Comware_vm(vrnetlab.VM):
++    def __init__(self, username, password, hostname, conn_mode):
++        disk_image = None
++        self.vm_type = "UNKNOWN"
++        self.vm_version = "UNKNOWN"
++
++        for e in sorted(os.listdir("/")):
++            if not disk_image and re.search(".qcow2$", e):
++                disk_image = "/" + e
++                if "h3c_vsr" in e:
++                    self.vm_type = "VSR"
++                if "h3c_s9850" in e:
++                    self.vm_type = "S9850"
++
++                # Comware release is carried in the image file name (h3c_vsr-7.1.064-R1362P12.qcow2)
++                m = re.search(r"(R\d{4}P?\d*)", e)
++                if m:
++                    self.vm_version = m.group(1)
++
++        # vSR1000: virtioa.qcow2 -> virtio disk, 2G/2 CPU are enough (1G/1CPU did not boot in the POC)
++        ram = 2048
++        smp = "2"
++        driveif = "virtio"
++        num_nics = 14
++
++        if self.vm_type == "S9850":
++            # S9850 (simware) was only seen booting from an IDE disk (hda.qcow2) with 4G RAM
++            ram = 4096
++            smp = "2"
++            driveif = "ide"
++            num_nics = 24
++
++        super(Comware_vm, self).__init__(
++            username,
++            password,
++            disk_image=disk_image,
++            ram=ram,
++            smp=smp,
++            driveif=driveif,
++        )
++
++        self.hostname = hostname
++        self.conn_mode = conn_mode
++        self.num_nics = num_nics
++        self.nic_type = "e1000"
++        # Comware prompts end with '>' (user view) or ']' (system view)
++        self.wait_pattern = "]"
++
++        if self.vm_type == "VSR":
++            # console is ready when aux0 tells us so
++            self.ready_pattern = rb"Press ENTER to get started"
++            self.ready_keys = b"\r"
++        else:
++            # S9850 loops on DHCP/TFTP 'Automatic configuration' until it is aborted with CTRL_D
++            # (older 7.1.070 builds print 'Automatic configuration is running, press CTRL_C or CTRL_D',
++            #  this one prints 'Performing automatic configuration... Press CTRL_C or CTRL_D to break.').
++            # The banner can be split across console reads or printed before the console attach, so
++            # the pattern is loose and CTRL_D is also sent blindly (see bootstrap_spin).
++            self.ready_pattern = rb"[Aa]utomatic configuration"
++            self.ready_keys = b"\x04"
++        self.console_ready = False
++        self.boot_ticks = 0
++
++    def bootstrap_spin(self):
++        """This function should be called periodically to do work."""
++
++        if self.spins > 300:
++            # too many spins with no result -> give up and restart
++            self.stop()
++            self.start()
++            return
++
++        if not self.console_ready:
++            (ridx, match, res) = self.tn.expect([self.ready_pattern], 1)
++            if res:
++                self.spins = 0  # reset spin counter if we saw anything
++            if match:
++                self.logger.info("Comware console is ready, waking it up")
++                self.tn.write(self.ready_keys)
++                time.sleep(2)
++                self.console_ready = True
++                return
++            time.sleep(2)
++            self.spins += 1
++            self.boot_ticks += 1
++            if self.vm_type == "S9850" and self.boot_ticks % 15 == 0:
++                # banner never matched (S9850 ZTP, flaky in 1 of 4 boots): abort ZTP blindly
++                self.logger.info("Automatic configuration banner not seen, sending CTRL_D")
++                self.tn.write(self.ready_keys)
++            return
++
++        # Nudge the console so the prompt is re-printed if a previous read consumed it.
++        self.tn.write(b"\r\n")
++
++        # First check for prompt
++        (ridx, match, res) = self.tn.expect([b"<H3C>"], 1)
++
++        # Read any additional available output immediately
++        try:
++            extra_output = self.tn.read_very_eager()
++        except EOFError:
++            extra_output = b""
++
++        # Combine the two (so we don't miss anything)
++        full_output = b"".join([res or b"", extra_output or b""])
++
++        # Print/log each line received
++        if full_output:
++            decoded_output = full_output.decode(errors="ignore")
++            for line in decoded_output.splitlines():
++                if line.strip():  # skip empty lines
++                    self.logger.info(f"DEVICE: {line}")
++            self.spins = 0  # reset spin counter if we saw anything
++
++        # If prompt matched (via expect OR drained into full_output) do config
++        if (match and ridx == 0) or (b"<H3C>" in full_output):
++            self.logger.info("Running bootstrap_config()")
++            self.bootstrap_config()
++            self.startup_config()
++            time.sleep(1)
++            self.tn.close()
++            startup_time = datetime.datetime.now() - self.start_time
++            self.logger.info(f"Startup complete in: {startup_time}")
++            self.running = True
++            return
++
++        time.sleep(5)
++        self.spins += 1
++
++        return
++
++    def wait_write(
++        self,
++        cmd,
++        wait="__defaultpattern__",
++        con=None,
++        clean_buffer=False,
++        hold="",
++        timeout=20,
++    ):
++        """Bound every Comware console wait with a timeout, so a missed prompt
++        degrades to wait-then-proceed instead of a permanent hang."""
++        super().wait_write(
++            cmd,
++            wait=wait,
++            con=con,
++            clean_buffer=clean_buffer,
++            hold=hold,
++            timeout=timeout,
++        )
++
++    def mgmt_interface(self):
++        """Name of the Comware interface behind the QEMU mgmt NIC."""
++        if self.vm_type == "S9850":
++            # mgmt NIC is the first PCI NIC -> M-GigabitEthernet0/0/0; data NICs follow as HGE1/0/N
++            return "M-GigabitEthernet 0/0/0"
++        # vSR: the mgmt NIC enumerates after the data NICs -> GigabitEthernet<highest data ethN + 1>/0
++        return f"GigabitEthernet {self.highest_provisioned_nic_num + 1}/0"
++
++    def bootstrap_mgmt_interface(self):
++        self.wait_write(cmd="screen-length disable", wait=None)
++        self.wait_write(cmd="system-view", wait=">")
++        self.wait_write(cmd=f"ip vpn-instance {MGMT_VPN}", wait="]")
++        self.wait_write(cmd="quit", wait="]")
++        self.wait_write(cmd=f"interface {self.mgmt_interface()}", wait="]")
++        self.wait_write(cmd="undo shutdown", wait="]")
++        self.wait_write(cmd=f"ip binding vpn-instance {MGMT_VPN}", wait="]")
++        self.wait_write(
++            cmd=f"ip address {self.mgmt_address_ipv4.replace('/', ' ')}", wait="]"
++        )
++        self.wait_write(cmd="quit", wait="]")
++        self.wait_write(
++            cmd=f"ip route-static vpn-instance {MGMT_VPN} 0.0.0.0 0 {self.mgmt_gw_ipv4}",
++            wait="]",
++        )
++
++    def bootstrap_config(self):
++        """Do the actual bootstrap config"""
++
++        self.logger.info("Applying generic bootstrap config...")
++
++        self.bootstrap_mgmt_interface()
++        self.wait_write(cmd=f"sysname {self.hostname}", wait="]")
++
++        # Comware rejects short/simple passwords ('% Wrong parameter') even with
++        # 'undo password-control enable' (length 10 / 2 char types / no user name stay enforced)
++        self.wait_write(cmd="undo password-control enable", wait="]")
++        self.wait_write(cmd="password-control length 4", wait="]")
++        self.wait_write(cmd="password-control composition type-number 1", wait="]")
++        self.wait_write(cmd="undo password-control complexity user-name check", wait="]")
++
++        self.wait_write(cmd=f"undo local-user {self.username} class manage", wait="]")
++        self.wait_write(cmd=f"local-user {self.username} class manage", wait="]")
++        self.wait_write(cmd=f"password simple {self.password}", wait="]")
++        self.wait_write(cmd="service-type ssh telnet terminal", wait="]")
++        self.wait_write(cmd="authorization-attribute user-role network-admin", wait="]")
++        self.wait_write(cmd="quit", wait="]")
++
++        # VTY configuration
++        self.wait_write(cmd="line vty 0 63", wait="]")
++        self.wait_write(cmd="authentication-mode scheme", wait="]")
++        self.wait_write(cmd="protocol inbound all", wait="]")
++        self.wait_write(cmd="user-role network-admin", wait="]")
++        self.wait_write(cmd="quit", wait="]")
++
++        # Enable stelnet, sftp, scp, telnet
++        self.wait_write(cmd="ssh server enable", wait="]")
++        self.wait_write(cmd="sftp server enable", wait="]")
++        self.wait_write(cmd="scp server enable", wait="]")
++        self.wait_write(cmd="telnet server enable", wait="]")
++        self.wait_write(cmd="netconf ssh server enable", wait="]")
++
++        self.wait_write(cmd="return", wait="]")
++        time.sleep(2)
++
++    def startup_config(self):
++        if not os.path.exists(STARTUP_CONFIG_FILE):
++            self.logger.trace(f"Startup config file {STARTUP_CONFIG_FILE} not found")
++            return
++
++        # Comware 7.1 has no 'execute'/'configuration replace' for partial files on these images,
++        # so the startup config is typed into system-view line by line (partial snippets work).
++        with open(STARTUP_CONFIG_FILE, "r") as file:
++            lines = [ln.rstrip() for ln in file.read().splitlines()]
++
++        self.wait_write(cmd="system-view", wait=">")
++        for line in lines:
++            if not line.strip() or line.strip().startswith("#"):
++                continue
++            if line.strip() in ("return", "save", "y"):
++                continue
++            self.wait_write(cmd=line, wait="]")
++        self.wait_write(cmd="return", wait="]")
++        self.wait_write(cmd="save force", wait=">")
++        time.sleep(3)
++        print(f"File '{STARTUP_CONFIG_FILE}' successfully loaded")
++
++
++class Comware(vrnetlab.VR):
++    def __init__(self, hostname, username, password, conn_mode):
++        super(Comware, self).__init__(username, password)
++        self.vms = [Comware_vm(username, password, hostname, conn_mode)]
++
++
++if __name__ == "__main__":
++    import argparse
++
++    parser = argparse.ArgumentParser(description="")
++    parser.add_argument(
++        "--trace", action="store_true", help="enable trace level logging"
++    )
++    parser.add_argument("--hostname", default="vr-comware", help="Router hostname")
++    parser.add_argument("--username", default="vrnetlab", help="Username")
++    parser.add_argument("--password", default="VR-netlab9", help="Password")
++    parser.add_argument(
++        "--connection-mode",
++        default="tc",
++        help="Connection mode to use in the datapath",
++    )
++
++    args = parser.parse_args()
++
++    LOG_FORMAT = "%(asctime)s: %(module)-10s %(levelname)-8s %(message)s"
++    logging.basicConfig(format=LOG_FORMAT)
++    logger = logging.getLogger()
++
++    logger.setLevel(logging.DEBUG)
++
++    if args.trace:
++        logger.setLevel(1)
++
++    vr = Comware(
++        args.hostname, args.username, args.password, conn_mode=args.connection_mode
++    )
++    vr.start()
