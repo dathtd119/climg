@@ -1,9 +1,9 @@
-"""Node Templates of the containerlab-app web UI (<home>/.clab/ui/custom-nodes.json).
+"""Node Templates of the official containerlab web app ($HOME/.clab/ui/custom-nodes.json of the container user).
 
 climg only ever touches entries it created itself (names listed in nodetpl-owned.json). Two writers:
-  file  - read-modify-write of the JSON file under a host flock; root-owned files go through `docker exec -i APP`
-          (temp file + mv inside the container)
-  rest  - POST/DELETE per entry on the app's /api/runtime/ui/custom-nodes
+  rest  - POST/DELETE per entry on the app's /api/runtime/ui/custom-nodes (default; `auto` means rest)
+  file  - read-modify-write of the JSON file under a host flock; unwritable files go through `docker exec -i APP`
+          (temp file + mv inside the container, at <container $HOME>/.clab/ui/custom-nodes.json)
 """
 
 import contextlib
@@ -20,8 +20,7 @@ import urllib.request
 from . import dockerx, template
 from .util import ClimgError, progress, warn
 
-APP_ROOT = "/root/.clab"                 # where the app container sees its workspace (mount destination)
-APP_FILE = APP_ROOT + "/ui/custom-nodes.json"
+STORE_REL = ".clab/ui/custom-nodes.json"   # relative to the app container user's $HOME (os.homedir() upstream)
 BUILTIN_DEFAULTS = [   # what the app serves while the file is missing; a file created by us must start with these
     {"name": "SRLinux Latest", "kind": "nokia_srlinux", "type": "ixr-d1", "image": "ghcr.io/nokia/srlinux:latest",
      "icon": "router", "baseName": "srl", "interfacePattern": "e1-{n}", "setDefault": True},
@@ -41,20 +40,32 @@ def tpl_name(kind, tag):
     return f"{kind.vendor.lower()}-{model.lower()}-{ver}"
 
 
-def build_entry(kind, tag):
+def lab_credentials(cfg):
+    """{username, password} the templates carry (the climg `credentials` config), or None when not configured."""
+    c = getattr(cfg, "credentials", None)
+    if isinstance(c, dict) and c.get("username") and c.get("password"):
+        return {"username": str(c["username"]), "password": str(c["password"])}
+    return None
+
+
+def build_entry(kind, tag, creds=None):
+    """creds: {username, password} -> `credentials` of the template; the official app copies it into every node
+    placed from the template (written as the node's own `credentials` in the topology)."""
     ver = tag.rsplit(":", 1)[1]
     base = ver.split("-", 1)[0].lower() if kind.family_match else kind.ui.get("base") or kind.alias.replace("_", "")
-    e = {"name": tpl_name(kind, tag), "kind": kind.name, "image": tag, "icon": kind.ui.get("icon", "router"),
+    e = {"name": tpl_name(kind, tag), "kind": kind.clab_kind, "image": tag, "icon": kind.ui.get("icon", "router"),
          "baseName": base, "interfacePattern": template.interface_pattern(kind), "setDefault": False}
     env = template.node_env(kind)
     if env:
         e["env"] = env
+    if creds:
+        e["credentials"] = {"username": creds["username"], "password": creds["password"]}
     return e
 
 
-def entry_for_tag(kinds, tag):
+def entry_for_tag(kinds, tag, creds=None):
     k = kinds.by_repo(dockerx.split_tag(tag)[0])
-    return build_entry(k, tag) if k else None
+    return build_entry(k, tag, creds) if k else None
 
 
 # ------------------------------------------------------------------ ownership
@@ -87,6 +98,7 @@ def save_owned(cfg, names, generated=None):
     tmp = cfg.nodetpl_owned_file + ".new"
     with open(tmp, "w") as f:
         json.dump({"names": sorted(names), "generated": {n: gen[n] for n in sorted(gen) if n in names}}, f, indent=1)
+    os.chmod(tmp, 0o600)                         # baselines carry the lab credentials
     os.replace(tmp, cfg.nodetpl_owned_file)
 
 
@@ -98,11 +110,11 @@ def _strip(entry):
     return {k: v for k, v in entry.items() if k != "setDefault"}
 
 
-def regen_for(kinds):
+def regen_for(kinds, creds=None):
     """regen(entry) -> what climg would generate now for that template's image (None when unknown)."""
     def regen(entry):
         try:
-            return entry_for_tag(kinds, entry.get("image") or "")
+            return entry_for_tag(kinds, entry.get("image") or "", creds)
         except (ValueError, IndexError, AttributeError):
             return None
     return regen if kinds is not None else None
@@ -197,6 +209,28 @@ def _edited(entry, base, regen):
 
 # ------------------------------------------------------------------ writers
 
+def app_home(cfg):
+    """$HOME of the app container's user: the `app_home` config key, else `docker exec <app> sh -c 'echo $HOME'`."""
+    if cfg.app_home:
+        return cfg.app_home.rstrip("/") or "/"
+    if not cfg.app_container:
+        raise ClimgError("container $HOME unknown: set app_container or app_home in the config")
+    try:
+        p = subprocess.run(["docker", "exec", cfg.app_container, "sh", "-c", "echo $HOME"], text=True,
+                           capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as ex:
+        raise ClimgError(f"cannot read $HOME of container {cfg.app_container}: {ex}")
+    home = p.stdout.strip()
+    if p.returncode != 0 or not home.startswith("/"):
+        raise ClimgError(f"cannot read $HOME of container {cfg.app_container}: {(p.stderr or p.stdout).strip()[:200]}")
+    return home.rstrip("/") or "/"
+
+
+def app_file(cfg):
+    """In-container path of the app's Node Template store."""
+    return app_home(cfg) + "/" + STORE_REL
+
+
 def _docker_cat(app, path):
     p = subprocess.run(["docker", "exec", app, "cat", path], text=True, capture_output=True)
     if p.returncode != 0:
@@ -211,8 +245,8 @@ class FileWriter:
 
     def __init__(self, cfg):
         if not cfg.nodetpl_file:
-            raise ClimgError("Node Template file unknown (REST only: /root/.clab is not mounted into the app, "
-                             "or no app); use --writer rest or run `climg init`")
+            raise ClimgError("Node Template file unknown (REST only: no mount of the app container's $HOME/.clab "
+                             "found, or no app); use --writer rest or run `climg init`")
         self.cfg, self.path, self.app = cfg, cfg.nodetpl_file, cfg.app_container
 
     def read(self):
@@ -224,7 +258,7 @@ class FileWriter:
         except PermissionError:
             if not self.app:
                 raise ClimgError(f"{self.path} is not readable and no app container is configured")
-            text = _docker_cat(self.app, APP_FILE)
+            text = _docker_cat(self.app, app_file(self.cfg))
             if text is None:
                 return None
         try:
@@ -257,8 +291,10 @@ class FileWriter:
                 os.unlink(self.path + ".climg.tmp")
         if not self.app:
             raise ClimgError(f"{self.path} is not writable and no app container is configured")
-        tmp = APP_FILE + ".climg.tmp"
-        script = f"mkdir -p {os.path.dirname(APP_FILE)} && cat > {tmp} && chmod 0640 {tmp} && mv {tmp} {APP_FILE}"
+        target = app_file(self.cfg)
+        tmp = target + ".climg.tmp"
+        script = (f"mkdir -p '{os.path.dirname(target)}' && cat > '{tmp}' && chmod 0640 '{tmp}' && "
+                  f"mv '{tmp}' '{target}'")
         p = subprocess.run(["docker", "exec", "-i", self.app, "sh", "-c", script], input=text, text=True,
                            capture_output=True)
         if p.returncode != 0:
@@ -319,9 +355,17 @@ def reachable(cfg):
 
 
 def pick_writer(cfg, choice=None):
+    """auto = REST. The official app only reads its own store, so a silent file fallback could write a file nobody
+    reads; when REST is unreachable `auto` fails and names the explicit `--writer file` escape hatch."""
     choice = choice or cfg.nodetpl_writer
     if choice == "auto":
-        choice = "rest" if reachable(cfg) else "file"
+        w = Rest(cfg)
+        try:
+            w.read()
+        except ClimgError as ex:
+            raise ClimgError(f"{ex}; start the app or fix nodetpl_url, or pass --writer file (writes the store file "
+                             f"directly; only valid when it is the file the app reads)")
+        return w
     return Rest(cfg) if choice == "rest" else FileWriter(cfg)
 
 
@@ -374,7 +418,7 @@ def apply_ops(cfg, ops, writer=None, dry_run=False, kinds=None):
         current = w.read()
         if current is None:
             current = w.initial()
-        new, changes, skipped = merge(current, ops, owned, base, regen_for(kinds))
+        new, changes, skipped = merge(current, ops, owned, base, regen_for(kinds, lab_credentials(cfg)))
         # owned names that were removed by someone else before this merge are forgotten so a later user entry is never
         # claimed; names this run deletes/prunes are disowned only once the writer applied them (changes)
         forgotten = owned - {c.get("name") for c in current}
@@ -414,7 +458,7 @@ def built_entries(cfg, kinds, images=None):
         if not im["vrnetlab"]:
             continue
         for tag in im["tags"]:
-            e = entry_for_tag(kinds, tag)
+            e = entry_for_tag(kinds, tag, lab_credentials(cfg))
             if e:
                 out[e["name"]] = e
     return out
@@ -432,7 +476,7 @@ def after_build(cfg, kinds, tag, write=True):
     """Hook for pull/add/build: upsert the template of a freshly built image; failures warn, never fail the build.
     Returns {name, written, ...} for the JSON result (None when the image has no known kind). With write=False
     (--no-nodetpl) nothing is written and the result names the template that would be."""
-    e = entry_for_tag(kinds, tag)
+    e = entry_for_tag(kinds, tag, lab_credentials(cfg))
     if not e:
         return None
     if not write:

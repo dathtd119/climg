@@ -39,14 +39,29 @@ def find_app(configured=None, containers=None):
 
 
 def inspect_app(name):
-    """(WEB_LOCAL_WORKSPACE or None, host source of the /root/.clab mount or None)."""
+    """(WEB_LOCAL_WORKSPACE or None, [(source, destination)] of the mounts, container $HOME or None)."""
     out = _docker(["inspect", name, "--format", "{{json .Config.Env}}\t{{json .Mounts}}"])
     if not out:
-        return None, None
+        return None, [], None
     env_s, mounts_s = out.strip().split("\t", 1)
     ws = next((e.split("=", 1)[1] for e in json.loads(env_s) if e.startswith("WEB_LOCAL_WORKSPACE=")), None)
-    src = next((m["Source"] for m in json.loads(mounts_s) if m.get("Destination") == "/root/.clab"), None)
-    return ws or None, src
+    mounts = [(m["Source"], m["Destination"]) for m in json.loads(mounts_s) if m.get("Source") and m.get("Destination")]
+    home = (_docker(["exec", name, "sh", "-c", "echo $HOME"]) or "").strip()
+    return ws or None, mounts, home if home.startswith("/") else None
+
+
+def store_file(mounts, home):
+    """Host path of the app's custom-nodes.json, only when a mount destination is exactly <home>/.clab or
+    <home>/.clab/ui (what the app reads is <home>/.clab/ui/custom-nodes.json); otherwise None = REST only."""
+    if not home:
+        return None
+    base = home.rstrip("/") + "/.clab"
+    for src, dst in mounts:
+        if dst.rstrip("/") == base:
+            return os.path.join(src, "ui", "custom-nodes.json")
+        if dst.rstrip("/") == base + "/ui":
+            return os.path.join(src, "custom-nodes.json")
+    return None
 
 
 def detect(flags, existing=None, containers=None, inspector=inspect_app):
@@ -55,9 +70,9 @@ def detect(flags, existing=None, containers=None, inspector=inspect_app):
     existing = existing or {}
     notes = []
     app = find_app(flags.get("app_container") or existing.get("app_container"), containers)
-    app_ws = app_src = None
+    app_ws, mounts, home = None, [], None
     if app:
-        app_ws, app_src = inspector(app)
+        app_ws, mounts, home = inspector(app)
     if flags.get("workspace"):
         ws, why = flags["workspace"], "--workspace"
     elif app:
@@ -66,16 +81,15 @@ def detect(flags, existing=None, containers=None, inspector=inspect_app):
         ws, why = DEFAULT_WORKSPACE, "containerlab default (no app container running)"
     ws = os.path.expanduser(ws)
     notes.append(f"workspace: {ws}  ({why})")
+    tpl = None
     if app:
-        if app_src:
-            tpl = os.path.join(app_src, "ui", "custom-nodes.json")
-            notes.append(f"node templates: {tpl}  (host source of {app}:/root/.clab)")
+        tpl = store_file(mounts, home)
+        if tpl:
+            notes.append(f"node templates: {tpl}  (host source of {app}:{home}/.clab)")
         else:
-            tpl = None
-            notes.append(f"node templates: REST only ({app} does not mount /root/.clab)")
+            notes.append(f"node templates: REST only ({app} mounts neither {home or '$HOME'}/.clab nor its ui/ dir)")
     else:
-        tpl = os.path.join(ws, "ui", "custom-nodes.json")
-        notes.append(f"node templates: {tpl}  (no app container)")
+        notes.append("node templates: REST only (no app container running)")
     images = flags.get("images_dir")
     imgs = [os.path.expanduser(images)] if images else existing.get("images_dirs") or ["~/.local/share/climg/images"]
     imgs = [os.path.expanduser(p) for p in imgs]
@@ -86,7 +100,7 @@ def detect(flags, existing=None, containers=None, inspector=inspect_app):
             for p in existing.get("lab_roots") or []] or [ws]
     cfg = {k: v for k, v in existing.items() if k in DEFAULTS and k != "vendor_dirs"}
     cfg.update({"workspace": ws, "images_dirs": imgs, "vrnetlab": vr, "app_container": app,
-                "nodetpl_file": tpl, "lab_roots": labs})
+                "nodetpl_file": tpl, "app_home": home or existing.get("app_home"), "lab_roots": labs})
     cfg.setdefault("state_dir", DEFAULTS["state_dir"])
     cfg.setdefault("credentials", DEFAULTS["credentials"])
     notes.append(f"images dirs: {', '.join(imgs)}")

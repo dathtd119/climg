@@ -13,9 +13,10 @@ DEFAULTS = {
     "images_dirs": [],                 # hand-imported vendor images (default: <state>/images)
     "workspace": None,                 # containerlab workspace (default ~/.clab, or the app's WEB_LOCAL_WORKSPACE)
     "app_container": None,             # running containerlab-app container, when one is used
-    "nodetpl_file": None,              # host path of the app's ui/custom-nodes.json; null = REST only
+    "app_home": None,                  # $HOME of the app container's user (file writer); null = ask `docker exec`
+    "nodetpl_file": None,              # host path backing <app $HOME>/.clab/ui/custom-nodes.json; null = REST only
     "nodetpl_url": "https://127.0.0.1:3001",   # containerlab-app base URL for REST mode
-    "nodetpl_writer": "auto",          # auto | file | rest
+    "nodetpl_writer": "auto",          # auto (= rest, fails when the app is unreachable) | file | rest
     "mirrors": ["main", "drive", "legacy"],   # LabHub hostname keys, tried in this order
     "disk_floor_gb": 15,
     "max_builds": 2,
@@ -46,6 +47,7 @@ class Config:
         self.images_dirs = [x(p) for p in self.raw["images_dirs"] or []] or [os.path.join(self.state, "images")]
         self.workspace = x(self.raw["workspace"] or "~/.clab")
         self.app_container = self.raw["app_container"]
+        self.app_home = self.raw["app_home"]
         self.nodetpl_file = x(self.raw["nodetpl_file"]) if self.raw["nodetpl_file"] else None
         self.nodetpl_url = self.raw["nodetpl_url"]
         self.nodetpl_writer = self.raw["nodetpl_writer"]

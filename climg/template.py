@@ -1,4 +1,4 @@
-"""Template output: 2-node .clab.yml and containerlab-app node-templates JSON."""
+"""Template output: 2-node .clab.yml and an optional Node Template JSON array file (--ui; the app store is written by nodetpl)."""
 
 import json
 import os

@@ -4,6 +4,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -455,6 +456,76 @@ class NodeTemplateTests(unittest.TestCase):
             self.assertEqual(ops[1][1], "gone-1")
 
 
+class TemplateCredentialsTests(unittest.TestCase):
+    VSRX = "vrnetlab/juniper_vsrx:24.4R1.9"
+    SEC = "s3cret-xyz"
+
+    def cfg(self, d, creds=True):
+        raw = {"state_dir": d, "nodetpl_file": os.path.join(d, "ui", "custom-nodes.json"),
+               "nodetpl_url": "https://127.0.0.1:1"}
+        if creds:
+            raw["credentials"] = {"username": "admin", "password": self.SEC}
+        return Config(raw, "x")
+
+    def test_entry_carries_credentials_only_when_configured(self):
+        self.assertNotIn("credentials", nodetpl.entry_for_tag(KINDS, self.VSRX))
+        e = nodetpl.entry_for_tag(KINDS, self.VSRX, {"username": "admin", "password": self.SEC})
+        self.assertEqual(e["credentials"], {"username": "admin", "password": self.SEC})
+
+    def test_lab_credentials_needs_both_fields(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(nodetpl.lab_credentials(self.cfg(d)), {"username": "admin", "password": self.SEC})
+            self.assertIsNone(nodetpl.lab_credentials(self.cfg(d, False)))
+            half = Config({"state_dir": d, "credentials": {"username": "admin"}}, "x")
+            self.assertIsNone(nodetpl.lab_credentials(half))
+
+    def test_sync_adds_credentials_to_existing_owned_template(self):
+        im = [{"vrnetlab": True, "tags": [self.VSRX]}]
+        with tempfile.TemporaryDirectory() as d:
+            cfg = self.cfg(d, False)
+            w = nodetpl.FileWriter(cfg)
+            nodetpl.apply_ops(cfg, nodetpl.sync_ops(cfg, KINDS, im), w, kinds=KINDS)
+            name = nodetpl.entry_for_tag(KINDS, self.VSRX)["name"]
+            self.assertNotIn("credentials", next(c for c in json.load(open(cfg.nodetpl_file)) if c["name"] == name))
+            cfg = self.cfg(d)                                   # credentials configured later
+            ch, _, _ = nodetpl.apply_ops(cfg, nodetpl.sync_ops(cfg, KINDS, im), w, kinds=KINDS)
+            self.assertEqual([(a, n) for a, n, _ in ch], [("updated", name)])
+            cur = next(c for c in json.load(open(cfg.nodetpl_file)) if c["name"] == name)
+            self.assertEqual(cur["credentials"], {"username": "admin", "password": self.SEC})
+            ch, _, _ = nodetpl.apply_ops(cfg, nodetpl.sync_ops(cfg, KINDS, im), w, kinds=KINDS)
+            self.assertEqual(ch, [])                            # idempotent
+            self.assertEqual(oct(os.stat(cfg.nodetpl_owned_file).st_mode & 0o777), "0o600")
+
+    def test_sync_keeps_user_edited_credentials(self):
+        im = [{"vrnetlab": True, "tags": [self.VSRX]}]
+        with tempfile.TemporaryDirectory() as d:
+            cfg = self.cfg(d)
+            w = nodetpl.FileWriter(cfg)
+            nodetpl.apply_ops(cfg, nodetpl.sync_ops(cfg, KINDS, im), w, kinds=KINDS)
+            data = json.load(open(cfg.nodetpl_file))
+            for c in data:
+                if c.get("credentials"):
+                    c["credentials"] = {"username": "root", "password": "other"}
+            json.dump(data, open(cfg.nodetpl_file, "w"))
+            ch, _, _ = nodetpl.apply_ops(cfg, nodetpl.sync_ops(cfg, KINDS, im), w, kinds=KINDS)
+            self.assertEqual(ch, [])
+            self.assertEqual([c["credentials"]["username"] for c in json.load(open(cfg.nodetpl_file))
+                              if c.get("credentials")], ["root"])
+
+    def test_password_redacted_in_json_output(self):
+        from climg import util
+        e = nodetpl.entry_for_tag(KINDS, self.VSRX, {"username": "admin", "password": self.SEC})
+        old = util.SECRETS
+        util.SECRETS = [self.SEC]
+        try:
+            out = json.dumps(util.redact({"template": e, "nodetpl": {"entry": e}}))
+        finally:
+            util.SECRETS = old
+        self.assertNotIn(self.SEC, out)
+        self.assertIn(util.REDACTED, out)
+        self.assertIn('"admin"', out)
+
+
 class KeepUserEditsTests(unittest.TestCase):
     VSRX = "vrnetlab/juniper_vsrx:24.4R1.9"
     XRV = "vrnetlab/cisco_xrv9k:24.3.1"          # has env
@@ -744,9 +815,11 @@ class ApplyOpsLockTests(unittest.TestCase):
 class InitTests(unittest.TestCase):
     APP = [("containerlab-app", "ghcr.io/srl-labs/containerlab-web:latest")]
 
-    def det(self, flags=None, containers=None, ws="/home/u/.clab", src="/home/u/.clab", existing=None):
+    def det(self, flags=None, containers=None, ws="/home/u/.clab", src="/home/node/.clab", existing=None,
+            home="/home/node", dst=None):
+        mounts = [(src, dst or (home or "") + "/.clab")] if src else []
         return setup.detect(flags or {}, existing, containers if containers is not None else self.APP,
-                            lambda n: (ws, src))[0]
+                            lambda n: (ws, mounts, home))[0]
 
     def test_workspace_precedence(self):
         self.assertEqual(self.det({"workspace": "/w"})["workspace"], "/w")                       # flag first
@@ -760,15 +833,107 @@ class InitTests(unittest.TestCase):
         both = other + self.APP
         self.assertEqual(self.det(containers=both)["app_container"], "containerlab-app")
         self.assertEqual(self.det({"app_container": "x"}, both)["app_container"], "x")
-        self.assertEqual(self.det()["nodetpl_file"], "/home/u/.clab/ui/custom-nodes.json")
+        self.assertEqual(self.det()["nodetpl_file"], "/home/node/.clab/ui/custom-nodes.json")
+        self.assertEqual(self.det()["app_home"], "/home/node")
+        self.assertEqual(self.det(src="/h/ui", dst="/home/node/.clab/ui")["nodetpl_file"], "/h/ui/custom-nodes.json")
         self.assertIsNone(self.det(src=None)["nodetpl_file"])                                    # REST only
-        self.assertEqual(self.det(containers=[])["nodetpl_file"],
-                         os.path.join(os.path.expanduser("~/.clab"), "ui", "custom-nodes.json"))
+        self.assertIsNone(self.det(dst="/root/.clab")["nodetpl_file"])                           # not the container $HOME
+        self.assertIsNone(self.det(home=None)["nodetpl_file"])                                   # $HOME unknown
+        self.assertIsNone(self.det(containers=[])["nodetpl_file"])                               # no app: REST only
 
     def test_defaults(self):
         c = self.det()
         self.assertEqual(c["lab_roots"], [c["workspace"]])
         self.assertEqual(c["images_dirs"], [os.path.expanduser("~/.local/share/climg/images")])
+
+
+class AppHomeTests(unittest.TestCase):
+    def cfg(self, **kw):
+        return Config({"state_dir": "/tmp/x", "nodetpl_url": "https://127.0.0.1:1", **kw}, "x")
+
+    def test_home_from_docker_exec(self):
+        import subprocess
+        from unittest import mock
+        done = subprocess.CompletedProcess([], 0, stdout="/home/node\n", stderr="")
+        with mock.patch("subprocess.run", return_value=done) as run:
+            self.assertEqual(nodetpl.app_file(self.cfg(app_container="containerlab-app")),
+                             "/home/node/.clab/ui/custom-nodes.json")
+        self.assertEqual(run.call_args[0][0], ["docker", "exec", "containerlab-app", "sh", "-c", "echo $HOME"])
+
+    def test_configured_home_and_errors(self):
+        self.assertEqual(nodetpl.app_file(self.cfg(app_home="/opt/h/")), "/opt/h/.clab/ui/custom-nodes.json")
+        with self.assertRaises(ClimgError):
+            nodetpl.app_file(self.cfg())
+
+    def test_file_writer_docker_fallback_uses_home(self):
+        import subprocess
+        from unittest import mock
+        calls = []
+
+        def fake(cmd, **kw):
+            calls.append(cmd)
+            out = "/home/node\n" if "echo $HOME" in cmd else ""
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+        with tempfile.TemporaryDirectory() as d:
+            ro = os.path.join(d, "ro")
+            os.makedirs(ro, mode=0o500)
+            cfg = self.cfg(nodetpl_file=os.path.join(ro, "ui", "custom-nodes.json"), app_container="containerlab-app")
+            with mock.patch("subprocess.run", side_effect=fake):
+                nodetpl.FileWriter(cfg).commit([{"name": "a"}], [("created", "a", [])])
+            os.chmod(ro, 0o700)
+        script = calls[-1][-1]
+        self.assertIn("/home/node/.clab/ui/custom-nodes.json", script)
+        self.assertNotIn("/root/.clab", script)
+
+
+class WriterAutoTests(unittest.TestCase):
+    def cfg(self, **kw):
+        return Config({"state_dir": "/tmp/x", "nodetpl_url": "https://127.0.0.1:1", "nodetpl_file": "/tmp/x/f.json",
+                       **kw}, "x")
+
+    def test_auto_prefers_rest(self):
+        from unittest import mock
+        with mock.patch.object(nodetpl.Rest, "read", return_value=[]):
+            self.assertIsInstance(nodetpl.pick_writer(self.cfg()), nodetpl.Rest)
+
+    def test_auto_fails_loudly_instead_of_file_fallback(self):
+        with self.assertRaises(ClimgError) as cm:
+            nodetpl.pick_writer(self.cfg())          # dead port, nodetpl_file set: still no silent file write
+        self.assertIn("unreachable", str(cm.exception))
+        self.assertIn("--writer file", str(cm.exception))
+
+    def test_explicit_file_writer_still_works(self):
+        self.assertIsInstance(nodetpl.pick_writer(self.cfg(), "file"), nodetpl.FileWriter)
+
+
+class DoctorAppTests(unittest.TestCase):
+    def run_doctor(self, rest_read):
+        import contextlib
+        import io
+        import json as js
+        from unittest import mock
+        from climg.cli import main
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(nodetpl.Rest, "read", rest_read), \
+                mock.patch("climg.cli._probe_mirror", return_value=(206, 1)), contextlib.redirect_stdout(out):
+            cfgp = os.path.join(d, "c.yaml")
+            with open(cfgp, "w") as f:
+                f.write(f"state_dir: {d}\nnodetpl_url: https://127.0.0.1:1\n")
+            main(["--config", cfgp, "doctor", "--json"])
+        rows = js.loads(out.getvalue())
+        return next(r for r in rows if r["check"] == "containerlab-app")
+
+    def test_ok(self):
+        r = self.run_doctor(lambda self_: [{"name": "a"}])
+        self.assertEqual(r["status"], "ok")
+        self.assertIn("1 templates", r["detail"])
+
+    def test_fail(self):
+        def boom(self_):
+            raise ClimgError("containerlab-app REST at https://127.0.0.1:1 unreachable: refused")
+        r = self.run_doctor(boom)
+        self.assertEqual(r["status"], "FAIL")
+        self.assertIn("unreachable", r["detail"])
 
 
 class NoConfigTests(unittest.TestCase):
@@ -816,7 +981,7 @@ class VjunosCredentialPatchTests(unittest.TestCase):
         return d, os.path.join(d, sub, "docker")
 
     def patch_path(self, kind):
-        names = KINDS.get(kind).patches
+        names = [n for n in KINDS.get(kind).patches if "lab-credentials" in n]
         self.assertEqual(len(names), 1)
         return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "patches", names[0])
 

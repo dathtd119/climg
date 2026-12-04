@@ -48,8 +48,8 @@ def _out(args, result):
         emit_json(result)
 
 
-def _tpl_name(kinds, tag):
-    e = nodetpl.entry_for_tag(kinds, tag)
+def _tpl_name(kinds, tag, creds=None):
+    e = nodetpl.entry_for_tag(kinds, tag, creds)
     return {"name": e["name"], "written": False, "entry": e} if e else None
 
 
@@ -330,7 +330,7 @@ def cmd_pull(args, cfg, kinds):
     st, det = inv.status(rec)
     if st == "built" and not args.force and not args.tag:
         print(f"no-op: {rec['key']} is already built as {det}")
-        return _out(args, {"ref": rec["key"], "status": "noop", "tag": det, "nodetpl": _tpl_name(kinds, det)}) or 0
+        return _out(args, {"ref": rec["key"], "status": "noop", "tag": det, "nodetpl": _tpl_name(kinds, det, nodetpl.lab_credentials(cfg))}) or 0
     if not rec.get("kind"):
         raise ClimgError(f"{rec['key']} has no buildable kind; see `climg search --all`", "not_found")
     if rec["source"] == "docker":
@@ -362,7 +362,7 @@ def cmd_build(args, cfg, kinds):
         if inv.is_built(rec):
             tag = inv.built_tag(rec)
             print(f"no-op: {rec['key']} is already built as {tag}")
-            return _out(args, {"ref": rec["key"], "status": "noop", "tag": tag, "nodetpl": _tpl_name(kinds, tag)}) or 0
+            return _out(args, {"ref": rec["key"], "status": "noop", "tag": tag, "nodetpl": _tpl_name(kinds, tag, nodetpl.lab_credentials(cfg))}) or 0
         _confirm(args, f"Would build {rec['tag']} from {rec['path']}.")
         tag = _build_local(cfg, inv, rec, Log(cfg, rec["name"]), False)
         print(f"built {tag}")
@@ -537,7 +537,7 @@ def cmd_nodetpl(args, cfg, kinds):
     w = _writer(args, cfg)
     if args.action == "list":
         cur, owned, via = nodetpl.list_templates(cfg, w)
-        gen, regen = nodetpl.load_generated(cfg), nodetpl.regen_for(kinds)
+        gen, regen = nodetpl.load_generated(cfg), nodetpl.regen_for(kinds, nodetpl.lab_credentials(cfg))
         custom = {c.get("name") for c in cur if c.get("name") in owned
                   and nodetpl.is_customized(c, gen.get(c.get("name")), regen)}
         rows = [(("*" if c.get("name") in owned else " "), c.get("name"), c.get("kind"), c.get("image", "-"),
@@ -565,7 +565,7 @@ def cmd_nodetpl(args, cfg, kinds):
         if st != "built":
             raise ClimgError(f"{rec['key']} is not built yet (status {st}); `climg pull {rec['key']} --yes` first",
                              "not_found")
-        e = nodetpl.entry_for_tag(kinds, inv.built_tag(rec))
+        e = nodetpl.entry_for_tag(kinds, inv.built_tag(rec), nodetpl.lab_credentials(cfg))
         res = nodetpl.apply_ops(cfg, [("upsert", e)], w, kinds=kinds)
         _report(*res, False)
         _out(args, {**_tpl_result("add", *res, False), "template": e})
@@ -652,6 +652,11 @@ def cmd_doctor(args, cfg, kinds):
             code, ms = _probe_mirror(url[0])
             add(f"mirror {key}", code == 206, f"Range probe HTTP {code}" + (f" in {ms} ms" if ms else "") +
                 f"  {url[0].split('/')[2]}")
+    try:
+        n = len(nodetpl.Rest(cfg).read())
+        add("containerlab-app", True, f"{cfg.nodetpl_url}: /auth/endpoints + /api/runtime/ui/custom-nodes ok ({n} templates)")
+    except ClimgError as ex:
+        add("containerlab-app", False, str(ex)[:200])
     p = run(["docker", "version", "--format", "{{.Server.Version}}"]) if shutil.which("docker") else None
     add("docker", bool(p and p.returncode == 0), (p.stdout.strip() if p else "not installed")[:100])
     if not os.path.exists("/dev/kvm"):
@@ -759,7 +764,7 @@ def make_parser():
     p.add_argument("--build", action="store_true"); p.add_argument("--yes", action="store_true")
     p = add("template", cmd_template, "write a 2-node .clab.yml and/or merge a UI node template")
     machine(p)
-    p.add_argument("ref"); p.add_argument("-o", "--output", metavar="DIR"); p.add_argument("--ui", metavar="JSON")
+    p.add_argument("ref"); p.add_argument("-o", "--output", metavar="DIR"); p.add_argument("--ui", metavar="JSON", help="also merge a Node Template entry into this JSON array file (any path; not the app store, use `nodetpl add`)")
     p = add("init", cmd_init, "detect workspace/app/images dir, write the config, create the folders")
     machine(p)
     p.add_argument("--workspace"); p.add_argument("--images-dir"); p.add_argument("--vrnetlab")
