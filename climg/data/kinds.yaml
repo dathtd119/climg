@@ -208,11 +208,15 @@ kinds:
     labhub:
       - {re: '^viosl2-adventerprisek9-m\.ssa\.high_iron_(?P<ver>\d{8})$', target: 'vios_l2-adventerprisek9-m.ssa.high_iron_{ver}.qcow2'}
       - {re: '^viosl2-(?P<ver>\d+\.\d+\.\d+[a-z]?)$', target: 'cisco_viosl2-{ver}.qcow2'}
+      - {re: '^viosl2-adventerprisek9-m-(?P<ver>\d+\.\d+\.\d+[a-z]?)$', target: 'cisco_viosl2-{ver}.qcow2'}   # EVE/PNET dir name viosl2-adventerprisek9-m-15.2.4055
+      - {re: '^vios-adventerprisek9-m-(?P<ver>\d+\.\d+\.\d+[A-Za-z]?)$'}                                   # EVE/PNET dir name vios-adventerprisek9-m-15.6.2T
       - {re: '^vios-adventerprisek9-m\.spa\.(?P<ver>\d+-\d+\.m\d+)$', flags: i}
       - {re: '^iosv-(?P<a>\d+-\d+)-(?P<b>m\d+)$', ver: '{a}.{b}'}
     vendor_files:
       - {re: '^cisco_viosl2-(?P<ver>.+)\.qcow2$', target: 'cisco_viosl2-{ver}.qcow2'}
       - {re: '^vios_l2-.*_(?P<ver>\d{8})\.qcow2$', target: 'vios_l2-adventerprisek9-m.ssa.high_iron_{ver}.qcow2'}
+      - {re: '^viosl2-adventerprisek9-m-(?P<ver>\d+\.\d+\.\d+[a-z]?)\.qcow2$', target: 'cisco_viosl2-{ver}.qcow2'}
+      - {re: '^vios-adventerprisek9-m-(?P<ver>\d+\.\d+\.\d+[A-Za-z]?)\.qcow2$'}
       - {re: '^cisco_vios-(?P<ver>.+)\.qcow2$'}
       - {re: '^vios-adventerprisek9-m\.spa\.(?P<ver>\d+-\d+\.m\d+)\.qcow2$', flags: i}
     example: cisco_vios-159-3.M2.qcow2
